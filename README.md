@@ -3,6 +3,24 @@
 Move macOS screenshots out of the screenshot folder without hunting for their
 filenames. shotmove runs on macOS only.
 
+**Move the latest screenshot**
+```bash
+$ shotmove latest ~/myscreen.png
+Moved latest screenshot (taken today at 20:05:00) to /Users/me/myscreen.png
+```
+**Select from the last 30 minutes**
+```bash
+$ shotmove images/myscreen.png
+Select the screenshot
+
+> Today at 20:05:32
+  Today at 20:05:32
+  Today at 20:05:00
+
+<Enter> Move to images/myscreen.png
+↑/↓ Navigate  <Esc> Cancel
+```
+
 ## Install
 
 With [Homebrew](https://brew.sh):
@@ -80,10 +98,3 @@ go test ./...
 
 `TestMoveToExFAT` mounts a temporary exFAT disk image with `hdiutil`;
 `go test -short ./...` skips it.
-
-Pushing a `v*` tag that points at a commit on `main` runs the release
-workflow. GoReleaser builds the macOS binaries, signs and notarizes them,
-publishes a GitHub release, and updates the cask in `zafnz/homebrew-tap`.
-The workflow needs these repository secrets: `HOMEBREW_TAP_GITHUB_TOKEN`,
-`MACOS_SIGN_P12`, `MACOS_SIGN_PASSWORD`, `MACOS_NOTARY_KEY`,
-`MACOS_NOTARY_KEY_ID` and `MACOS_NOTARY_ISSUER_ID`.
