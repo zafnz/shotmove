@@ -1,0 +1,74 @@
+version: 2
+
+project_name: shotmove
+
+before:
+  hooks:
+    - go mod tidy
+    # A tagged release should not ship what CI would have rejected.
+    - go test ./...
+
+builds:
+  - id: shotmove
+    main: .
+    binary: shotmove
+    env:
+      - CGO_ENABLED=0
+    # shotmove reads macOS screenshot names and settings, so only macOS
+    # builds are published.
+    goos:
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+
+# Homebrew quarantines cask downloads, so an unsigned binary would be blocked
+# by Gatekeeper. The release workflow refuses to run without these secrets.
+notarize:
+  macos:
+    - enabled: '{{ isEnvSet "MACOS_SIGN_P12" }}'
+      ids:
+        - shotmove
+      sign:
+        certificate: "{{ .Env.MACOS_SIGN_P12 }}"
+        password: "{{ .Env.MACOS_SIGN_PASSWORD }}"
+      notarize:
+        issuer_id: "{{ .Env.MACOS_NOTARY_ISSUER_ID }}"
+        key_id: "{{ .Env.MACOS_NOTARY_KEY_ID }}"
+        key: "{{ .Env.MACOS_NOTARY_KEY }}"
+        wait: true
+        timeout: 20m
+
+archives:
+  - id: shotmove
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+homebrew_casks:
+  - name: shotmove
+    binaries:
+      - shotmove
+    directory: Casks
+    homepage: https://github.com/zafnz/shotmove
+    description: Move macOS screenshots without typing their filenames.
+    repository:
+      owner: zafnz
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    commit_author:
+      name: goreleaserbot
+      email: goreleaserbot@users.noreply.github.com

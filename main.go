@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -19,12 +20,13 @@ const usage = `Usage:
   shotmove [options] latest <path>
 
 Options:
-  -f, --force   Overwrite existing destination files
-  -p            Create missing destination directories without asking
-  -h, --help    Show this help
+  -f, --force    Overwrite existing destination files
+  -p, --parents  Create missing destination directories without asking
+  -h, --help     Show this help
 
-Select one or more recent screenshots from ~/Desktop, or use "latest"
-to move the newest screenshot immediately. An existing directory or a
+Select one or more recent screenshots from the macOS screenshot folder
+(~/Desktop unless changed in the Screenshot app), or use "latest" to move
+the newest screenshot immediately. An existing directory or a
 path ending in / is a directory destination; otherwise it is a filename.
 Flags may appear before or after the destination.`
 
@@ -37,10 +39,15 @@ func parseArgs(args []string) (options, error) {
 	var o options
 	var positional []string
 	parsing := true
+	// latestLiteral records that "latest" came after "--" and names a file.
+	latestLiteral := false
 	for _, arg := range args {
 		switch {
 		case parsing && arg == "--":
 			parsing = false
+		case !parsing && arg == "latest" && len(positional) == 0:
+			latestLiteral = true
+			positional = append(positional, arg)
 		case parsing && (arg == "-h" || arg == "--help"):
 			o.help = true
 		case parsing && (arg == "-f" || arg == "--force"):
@@ -59,6 +66,8 @@ func parseArgs(args []string) (options, error) {
 		return o, nil
 	}
 	switch {
+	case len(positional) == 1 && positional[0] == "latest" && !latestLiteral:
+		return o, errors.New("latest requires a destination (use ./latest or -- latest for a file named latest)")
 	case len(positional) == 1:
 		o.path = positional[0]
 	case len(positional) == 2 && positional[0] == "latest":
@@ -78,7 +87,10 @@ type screenshot struct {
 }
 
 var screenshotPrefix = regexp.MustCompile(`(?i)^screen\s?shot(?:\s|[_-])`)
-var screenshotTimestamp = regexp.MustCompile(`(?i)^screen\s?shot\s+(\d{4}-\d{2}-\d{2})\s+at\s+(\d{1,2}\.\d{2}\.\d{2})(?:\s*([ap]m))?`)
+
+// macOS 13 and later put U+202F (narrow no-break space) before AM/PM, which
+// \s does not match.
+var screenshotTimestamp = regexp.MustCompile(`(?i)^screen\s?shot\s+(\d{4}-\d{2}-\d{2})\s+at\s+(\d{1,2}\.\d{2}\.\d{2})(?:[\s\x{202F}]*([ap]m))?`)
 
 func takenAt(name string, fallback time.Time, loc *time.Location) time.Time {
 	m := screenshotTimestamp.FindStringSubmatch(name)
@@ -97,10 +109,47 @@ func takenAt(name string, fallback time.Time, loc *time.Location) time.Time {
 	return fallback
 }
 
-func screenshots(desktop string) ([]screenshot, error) {
-	entries, err := os.ReadDir(desktop)
+// screencaptureLocation returns the folder set in the Screenshot app's
+// Options menu, or an error when none is set.
+func screencaptureLocation() (string, error) {
+	out, err := exec.Command("defaults", "read", "com.apple.screencapture", "location").Output()
 	if err != nil {
-		return nil, fmt.Errorf("reading Desktop: %w", err)
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// screenshotDir returns the folder macOS saves screenshots to. It falls back
+// to ~/Desktop when no location is set or the configured folder does not
+// exist, since a missing folder can hold no screenshots.
+func screenshotDir(home string, location func() (string, error)) string {
+	desktop := filepath.Join(home, "Desktop")
+	loc, err := location()
+	if err != nil || loc == "" {
+		return desktop
+	}
+	loc = filepath.Clean(expandHome(loc, home))
+	if info, err := os.Stat(loc); err != nil || !info.IsDir() {
+		return desktop
+	}
+	return loc
+}
+
+// tildePath abbreviates paths under home with ~ for messages.
+func tildePath(p, home string) string {
+	if rel, err := filepath.Rel(home, p); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+		if rel == "." {
+			return "~"
+		}
+		return "~/" + rel
+	}
+	return p
+}
+
+func screenshots(dir string) ([]screenshot, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("reading screenshot folder: %w", err)
 	}
 	var shots []screenshot
 	for _, e := range entries {
@@ -120,7 +169,7 @@ func screenshots(desktop string) ([]screenshot, error) {
 		if !info.Mode().IsRegular() {
 			continue
 		}
-		shots = append(shots, screenshot{filepath.Join(desktop, name), takenAt(name, info.ModTime(), time.Local)})
+		shots = append(shots, screenshot{filepath.Join(dir, name), takenAt(name, info.ModTime(), time.Local)})
 	}
 	sort.Slice(shots, func(i, j int) bool {
 		if shots[i].taken.Equal(shots[j].taken) {
@@ -265,14 +314,34 @@ func planMoves(shots []screenshot, d destination, force bool) ([]movePlan, error
 	return plans, nil
 }
 
-// Rename without replacing an existing file, even if it appeared after
-// preflight. Cross-volume moves publish a complete temporary copy first.
-func moveFile(src, dst string, force bool) error {
-	rename := renameExclusive
+// publish renames src to dst. Without force it refuses to replace an
+// existing dst, even one that appeared after preflight.
+func publish(src, dst string, force bool) error {
 	if force {
-		rename = os.Rename
+		return os.Rename(src, dst)
 	}
-	err := rename(src, dst)
+	err := renameExclusive(src, dst)
+	if err == nil || !exclusiveUnsupported(err) {
+		return err
+	}
+	// Filesystems such as exFAT have no exclusive rename. Claim dst with an
+	// empty placeholder created with O_EXCL, then rename over it.
+	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	f.Close()
+	if err := os.Rename(src, dst); err != nil {
+		os.Remove(dst)
+		return err
+	}
+	return nil
+}
+
+// moveFile moves src to dst. Cross-volume moves publish a complete temporary
+// copy first.
+func moveFile(src, dst string, force bool) error {
+	err := publish(src, dst, force)
 	if err == nil {
 		return nil
 	}
@@ -313,7 +382,10 @@ func moveFile(src, dst string, force bool) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := rename(tmp.Name(), dst); err != nil {
+	if err := publish(tmp.Name(), dst, force); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("destination already exists: %s (use -f to overwrite)", dst)
+		}
 		return err
 	}
 	if err := os.Remove(src); err != nil {
@@ -339,12 +411,13 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	shots, err := screenshots(filepath.Join(home, "Desktop"))
+	dir := screenshotDir(home, screencaptureLocation)
+	shots, err := screenshots(dir)
 	if err != nil {
 		return err
 	}
 	if len(shots) == 0 {
-		return errors.New("no screenshots found on ~/Desktop")
+		return fmt.Errorf("no screenshots found in %s", tildePath(dir, home))
 	}
 	var selected []screenshot
 	if o.latest {

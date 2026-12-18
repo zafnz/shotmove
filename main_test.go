@@ -29,6 +29,13 @@ func TestArgs(t *testing.T) {
 	if _, err := parseArgs([]string{"latest", "x", "y"}); err == nil {
 		t.Fatal("accepted extra positional argument")
 	}
+	if _, err := parseArgs([]string{"-f", "latest"}); err == nil {
+		t.Fatal("accepted latest without a destination")
+	}
+	o, err = parseArgs([]string{"--", "latest"})
+	if err != nil || o.latest || o.path != "latest" {
+		t.Fatalf("-- latest: %+v %v", o, err)
+	}
 }
 
 func TestScreenshotsAndWindow(t *testing.T) {
@@ -57,9 +64,53 @@ func TestScreenshotsAndWindow(t *testing.T) {
 	if got := recent(shots); len(got) != 3 {
 		t.Fatalf("30 minute range: %+v", got)
 	}
+	for name, want := range map[string]int{
+		"Screenshot 2026-12-18 at 3.14.15\u202fPM.png":  15,
+		"Screenshot 2026-12-18 at 3.14.15\u202fAM.png":  3,
+		"Screenshot 2026-12-18 at 12.00.00\u202fAM.png": 0,
+		"Screenshot 2026-12-18 at 3.14.15 pm.png":       15,
+		"Screenshot 2026-12-18 at 15.14.15.png":         15,
+	} {
+		if got := takenAt(name, time.Time{}, time.UTC).Hour(); got != want {
+			t.Errorf("%q: hour %d, want %d", name, got, want)
+		}
+	}
 	fallback := time.Now()
 	if !takenAt("Screenshot unknown.png", fallback, time.Local).Equal(fallback) {
 		t.Fatal("did not use fallback timestamp")
+	}
+}
+
+func TestScreenshotDir(t *testing.T) {
+	home := t.TempDir()
+	desktop := filepath.Join(home, "Desktop")
+	shots := filepath.Join(home, "Pictures", "Shots")
+	if err := os.MkdirAll(shots, 0755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(home, "file"), "")
+	for _, tc := range []struct {
+		loc  string
+		err  error
+		want string
+	}{
+		{"", os.ErrNotExist, desktop},
+		{"", nil, desktop},
+		{"~/Pictures/Shots", nil, shots},
+		{shots + "/", nil, shots},
+		{"~/missing", nil, desktop},
+		{"~/file", nil, desktop},
+	} {
+		got := screenshotDir(home, func() (string, error) { return tc.loc, tc.err })
+		if got != tc.want {
+			t.Errorf("location %q (err %v): got %s, want %s", tc.loc, tc.err, got, tc.want)
+		}
+	}
+	if got := tildePath(shots, home); got != "~/Pictures/Shots" {
+		t.Errorf("tildePath: %s", got)
+	}
+	if got := tildePath("/elsewhere", home); got != "/elsewhere" {
+		t.Errorf("tildePath: %s", got)
 	}
 }
 
